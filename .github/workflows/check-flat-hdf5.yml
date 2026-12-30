@@ -1,0 +1,238 @@
+name: Check contiguous flat HDF5 labels with the shared DeePMD reader
+on:
+  push:
+    branches: ['verify/flat-hdf5-windows-ff78ea2']
+permissions:
+  contents: read
+jobs:
+  reader:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      DP_ENABLE_PYTORCH: '0'
+      DP_ENABLE_TENSORFLOW: '0'
+      DP_VARIANT: cpu
+      DP_INTERFACE_PREC: high
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      CMAKE_BUILD_PARALLEL_LEVEL: '3'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check upstream and inspect the proposed diff
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = ff78ea25652927d55a888ba6c433073aba02a125
+          git diff --exit-code HEAD^ HEAD -- deepmd source examples
+          grep -m 1 'model name' /proc/cpuinfo
+          python3 -V
+          git show HEAD^:deepmd/data/columns.py > ../upstream_columns.py
+          git apply --check .github/flat-hdf5.patch
+          git apply .github/flat-hdf5.patch
+          git diff --check
+          git diff -- deepmd/data/columns.py source/tests/common/test_deepmd_data.py
+          git diff -- deepmd/data/columns.py > ../reader.patch
+      - name: Install CPU-only checkout and the test dependencies
+        id: install
+        run: |
+          python3 -m venv ../reader-env
+          source ../reader-env/bin/activate
+          python -m pip install -q -U pip
+          python -m pip install -q -e '.[test]' 'ruff==0.16.0' 'numpy<2.6'
+          python -m pip check
+          python -c 'from deepmd.data import columns; print(columns.__file__)'
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+      - name: Check the new test catches the upstream per-frame reads
+        run: |
+          set -euo pipefail
+          git apply --reverse ../reader.patch
+          cmp ../upstream_columns.py deepmd/data/columns.py
+          if python -m pytest -q source/tests/common/test_deepmd_data.py::test_flat_hdf5_force_reads_one_slice_per_chunk > ../before.log 2>&1; then
+            echo "unexpected pass"; exit 1
+          fi
+          cat ../before.log
+          git apply ../reader.patch
+          grep -F 'assert reads == [slice' ../before.log
+          grep -F '1 failed' ../before.log
+          echo "CONTROL failed at slice-count assertion"
+      - name: Check formatting and lint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          ruff check deepmd/data/columns.py source/tests/common/test_deepmd_data.py
+          ruff format --check deepmd/data/columns.py source/tests/common/test_deepmd_data.py
+      - name: Run affected reader, batching and restart tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          git apply --reverse --check .github/flat-hdf5.patch
+          python -m pytest -q -rs source/tests/common/{test_deepmd_data,test_deepmd_data_grid_density,test_data_system_hessian,test_data_system_sampling,test_directory_data_progress}.py
+      - name: Check frame order, dtype, writes and slices
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          git apply --reverse --check .github/flat-hdf5.patch
+          cat > ../bench_deepmd.py <<'PY'
+          from pathlib import Path
+          import sys,os,importlib.util,time,resource,statistics,gc,itertools
+          import numpy as np,h5py
+          from deepmd.data import columns
+          from deepmd.data.reader import DeepmdData
+          from deepmd.utils.path import DPPath
+          from deepmd.utils import random as dp_random
+          from deepmd.env import GLOBAL_NP_FLOAT_PRECISION as precision
+          spec=importlib.util.spec_from_file_location("upstream_columns","../upstream_columns.py")
+          old=importlib.util.module_from_spec(spec)
+          sys.modules[spec.name]=old
+          spec.loader.exec_module(old)
+          assert Path(columns.__file__).resolve()==Path('deepmd/data/columns.py').resolve()
+          assert 'selection.start * width' in Path(columns.__file__).read_text()
+          assert 'selection.start * width' not in Path(old.__file__).read_text()
+          methods=[old.SetRows.read,columns.SetRows.read]
+          print("VERSIONS",sys.version.split()[0],h5py.__version__,h5py.version.hdf5_version,np.__version__,precision,columns.__file__)
+          folder=Path("examples/water/data/data_0")
+          out=Path('../case-h5')
+          out.mkdir(exist_ok=True)
+          types=np.loadtxt(folder/'type.raw',dtype=np.int32,ndmin=1)
+          coords,boxes,force,energy=[np.load(folder/'set.000'/f'{k}.npy')for k in ['coord','box','force','energy']]
+          n,atoms=coords.shape[0],len(types)
+          assert n==40 and atoms==192 and force.size==n*atoms*3
+          print('SAMPLE',n,atoms,coords.shape,force.shape,force.dtype)
+          def fixture(name,flat=True,reps=1,compression=None):
+              path=out/(name+'.h5')
+              with h5py.File(path,'w') as hf:
+                  hf['type.raw']=types
+                  for k,value in [('coord',coords),('box',boxes),('energy',energy),('force',force)]:
+                      v=np.tile(value.reshape(n,-1),(reps,1))
+                      if flat and k=='force':v=v.ravel()
+                      hf.create_dataset('set.000/'+k+'.npy',data=v,compression=compression)
+              return str(path)
+          def open_data(path,shuffle=False):
+              data=DeepmdData(path,shuffle_test=shuffle)
+              data.add("force",3,atomic=True,must=True)
+              data.add("energy",1,must=True,high_prec=True)
+              return data
+          def equal(a,b):
+              assert list(a)==list(b)
+              for k in a:
+                  x,y=np.asarray(a[k]),np.asarray(b[k])
+                  assert x.dtype==y.dtype and x.shape==y.shape and x.flags.writeable==y.flags.writeable,k
+                  np.testing.assert_array_equal(x,y)
+          def direct_cases():
+              cases=0
+              path=out/'edge.h5'
+              x=np.arange(13*36,dtype=np.float64).reshape(13,36)
+              with h5py.File(path,'w') as h:
+                  for dtype in (np.float32,np.float64,np.int32):
+                      for enc in (None,'gzip'):
+                          raw=x.astype(dtype)
+                          ds=h.create_dataset(str(dtype)+str(enc),data=raw.ravel(),compression=enc)
+                          source=columns.SetColumns(DPPath(str(folder/'set.000')),13,{})
+                          tests=[[],[0],[12],[4,3],[2,2],[5,2,3],[5,3,4],[12,0,12],[0,2,3,3,6],list(range(12,-1,-1))]
+                          tests += [list(range(i,j))for i in range(13)for j in range(i+1,14)]
+                          tests += [list(v)for v in itertools.product(range(4),repeat=3)]
+                          for idx in tests:
+                              rows=np.asarray(idx,dtype=np.int64)
+                              reader=columns.SetRows(source,rows)
+                              a,b=[m(reader,ds)for m in methods]
+                              assert a.flags.writeable==b.flags.writeable and a.dtype==b.dtype
+                              np.testing.assert_array_equal(a,b)
+                              np.testing.assert_array_equal(b,raw[rows])
+                              cases+=1
+              print("EXACT",cases,"direct selections incl. repeats, permutations, empty and nonzero start")
+          def check(path,reps):
+              for shuffle in (False,True):
+                  for chunk in (1,7,40,129):
+                      versions=[]
+                      for m in methods:
+                          columns.SetRows.read=m
+                          dp_random.seed(344)
+                          d=open_data(path,shuffle)
+                          calls=[]
+                          orig=h5py.Dataset.__getitem__
+                          def record(ds,key):
+                              if ds.name.endswith('/force.npy'):calls.append(key)
+                              return orig(ds,key)
+                          h5py.Dataset.__getitem__=record
+                          try:parts=list(d.iter_test(chunk_atoms=chunk*atoms))
+                          finally:h5py.Dataset.__getitem__=orig
+                          versions.append((parts,len(calls)))
+                          if not shuffle:
+                              v=np.concatenate([p['force']for p in parts])
+                              want=np.tile(force.reshape(n,atoms,3)[:,d.idx_map,:].reshape(n,-1),(reps,1)).astype(precision)
+                              np.testing.assert_array_equal(v,want)
+                      (a,na),(b,nb)=versions
+                      assert len(a)==len(b)
+                      for p,q in zip(a,b,strict=True):equal(p,q)
+                      print("CALLS",path,shuffle,chunk,len(b),na,nb)
+                      if not shuffle and 'matrix' not in path:
+                          assert na==n*reps and nb==len(b)
+          def bench(path,reps):
+              def one(which):
+                  columns.SetRows.read=methods[which]
+                  t=time.perf_counter_ns()
+                  data=open_data(path)
+                  s=time.perf_counter_ns()
+                  table=data.get_test()
+                  e=time.perf_counter_ns()
+                  assert table['force'].shape==(n*reps,3*atoms)
+                  return [(s-t)/1e6,(e-s)/1e6,(e-t)/1e6,resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024]
+              fresh=[[],[]]
+              for i in range(-2,10):
+                  for k in ((0,1),(1,0))[i%2]:
+                      r,w=os.pipe()
+                      pid=os.fork()
+                      if pid==0:
+                          os.close(r)
+                          gc.collect()
+                          result=one(k)
+                          os.write(w,' '.join(map(str,result)).encode())
+                          os.close(w)
+                          os._exit(0)
+                      os.close(w); res=os.read(r,512);os.close(r)
+                      assert os.waitpid(pid,0)[1]==0 and res
+                      if i>=0:fresh[k].append(list(map(float,res.split())))
+              def report(phase,a,b):
+                  median=statistics.median
+                  print("RESULT",path,phase,len(a),*[round(median(x),4)for x in (a,b)],"pairedPct",round(median(100*(1-y/x)for x,y in zip(a,b)),3),"wins",sum(x>y for x,y in zip(a,b)))
+                  print("RAW",path,phase,a,b)
+              for j,phase in enumerate(['setup_ms','first_read_ms','total_ms','peak_rss_MiB']):
+                  report(phase,*[[p[j]for p in vs]for vs in fresh])
+              data=open_data(path)
+              for shuffle in (False,True):
+                  dp_random.seed(123)
+                  data=open_data(path,shuffle)
+                  runs=[[],[]]
+                  for i in range(-2,14):
+                      x=[None,None]
+                      for k in ((0,1),(1,0))[i%2]:
+                          columns.SetRows.read=methods[k]
+                          t=time.perf_counter_ns()
+                          x[k]=data.get_test()
+                          elapsed=(time.perf_counter_ns()-t)/1e6
+                          if i>=0:runs[k].append(elapsed)
+                      equal(*x)
+                  report('warm_shuffled_ms'if shuffle else 'warm_ordered_ms',*runs)
+          if sys.argv[1]=='check':
+              direct_cases()
+              check(fixture('water-flat'),1)
+              check(fixture('water-gz',compression='gzip'),1)
+              check(fixture('water-matrix',False),1)
+              print("PASS all field, dtype, chunk order and call checks")
+          else:
+              bench(fixture('water-flat'),1)
+              bench(fixture('water-matrix',False),1)
+              bench(fixture('water-gz',compression='gzip'),1)
+              bench(fixture('water-repeated',reps=16),16)
+              print("PASS all timings with matched output")
+
+          PY
+          python ../bench_deepmd.py check
+          DP_INTERFACE_PREC=low python ../bench_deepmd.py check
+      - name: Time initialization and reads independently
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          git apply --reverse --check .github/flat-hdf5.patch
+          python ../bench_deepmd.py bench
+          git diff --check
