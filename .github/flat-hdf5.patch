@@ -1,0 +1,53 @@
+--- a/deepmd/data/columns.py
++++ b/deepmd/data/columns.py
+@@ -163,6 +163,11 @@
+             width = array.size // self.source.nframes
+             if isinstance(array, np.memmap):
+                 return array.reshape(self.source.nframes, width)[self.rows]
++            selection, inverse = self._hdf5_selection
++            if self.count and isinstance(selection, slice) and inverse is None:
++                start = selection.start * width
++                stop = selection.stop * width
++                return array[start:stop].reshape(self.count, width)
+             result = np.empty((len(self.rows), width), dtype=array.dtype)
+             for row, source in enumerate(self.rows):
+                 result[row] = array[source * width : (source + 1) * width]
+--- a/source/tests/common/test_deepmd_data.py
++++ b/source/tests/common/test_deepmd_data.py
+@@ -129,6 +129,36 @@
+                 assert "hessian" not in chunk
+ 
+ 
++def test_flat_hdf5_force_reads_one_slice_per_chunk(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """Flat labels follow frame offsets even when the last chunk is short."""
++    path = tmp_path / "data.h5"
++    forces = np.arange(15, dtype=np.float64)
++    with h5py.File(path, "w") as handle:
++        handle["type.raw"] = [0]
++        handle["set.000/coord.npy"] = np.zeros((5, 3))
++        handle["set.000/box.npy"] = np.tile(np.eye(3).reshape(1, 9), (5, 1))
++        handle["set.000/force.npy"] = forces
++
++    reads = []
++    getitem = h5py.Dataset.__getitem__
++
++    def record_read(dataset: h5py.Dataset, key: slice) -> np.ndarray:
++        if dataset.name == "/set.000/force.npy":
++            reads.append(key)
++        return getitem(dataset, key)
++
++    monkeypatch.setattr(h5py.Dataset, "__getitem__", record_read)
++    data = DeepmdData(str(path), shuffle_test=False)
++    data.add("force", 3, atomic=True, must=True)
++    chunks = list(data.iter_test(chunk_atoms=2))
++    np.testing.assert_array_equal(
++        np.concatenate([chunk["force"] for chunk in chunks]), forces.reshape(5, 3)
++    )
++    assert reads == [slice(0, 6), slice(6, 12), slice(12, 15)]
++
++
+ def test_hessian_frame_count_before_slicing(tmp_path: Path) -> None:
+     """A selected prefix still belongs to a complete set of paired labels."""
+     (tmp_path / "type.raw").write_text("0\n1\n")
